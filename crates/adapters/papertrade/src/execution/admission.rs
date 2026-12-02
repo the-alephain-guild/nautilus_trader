@@ -48,6 +48,9 @@ impl Inner {
         deadline: u64,
         now: u64,
     ) -> Result<&PapertradeSigner> {
+        if let Some(hold) = &self.config.execution_hold {
+            hold.require_released()?;
+        }
         ensure!(
             deadline > now && deadline - now <= 3_600,
             "Intent deadline is outside the next hour"

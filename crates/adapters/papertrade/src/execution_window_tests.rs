@@ -28,7 +28,7 @@ use super::{
     *,
 };
 use crate::{
-    config::{PapertradeExecutionClientConfig, PapertradeRiskBlocker},
+    config::{PapertradeExecutionClientConfig, PapertradeExecutionHold, PapertradeRiskBlocker},
     factories::PapertradeExecutionClientFactory,
     journal::JournalEntry,
 };
@@ -45,6 +45,173 @@ pub(super) fn bind_window(
     let blocker = PapertradeRiskBlocker::default();
     harness.config.risk_blocker = Some(blocker.clone());
     blocker
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn held_execution_refuses_new_and_retained_open_or_close(#[case] closing: bool) {
+    let _serial = support::SERIAL.lock().await;
+    let mut harness = support::Harness::new().await;
+    let now = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000_000;
+    let blocker = bind_window(&mut harness, now, 7200, 10800);
+    let hold = PapertradeExecutionHold::default();
+    harness.config.execution_hold = Some(hold.clone());
+    let (mut client, _, _) = client_at(&harness, now);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let (order, command) = if closing {
+        close_order(&harness, &client)
+    } else {
+        order(&harness)
+    };
+
+    assert!(
+        client
+            .prepare_order(&command, &order)
+            .unwrap_err()
+            .to_string()
+            .contains("held for opening release")
+    );
+    assert!(client.inner.journal.entries().unwrap().is_empty());
+    let entry = legacy_prepared(&client, &command, closing, now);
+    assert!(
+        client
+            .inner
+            .submit_prepared(command.client_order_id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("held for opening release")
+    );
+    assert!(!client.inner.current_entry(&entry).unwrap().send_attempted);
+    assert_eq!(harness.source.intent_requests.load(Ordering::SeqCst), 0);
+
+    blocker.freeze();
+    hold.release().unwrap();
+    let result = client.inner.submit_prepared(command.client_order_id).await;
+    assert_eq!(result.is_ok(), closing, "{result:?}");
+    assert_eq!(
+        harness.source.intent_requests.load(Ordering::SeqCst),
+        usize::from(closing)
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn held_execution_refuses_new_and_retained_cancels(#[case] closing: bool) {
+    let _serial = support::SERIAL.lock().await;
+    let mut harness = support::Harness::new().await;
+    let now = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000_000;
+    bind_window(&mut harness, now, 7200, 10800);
+    let hold = PapertradeExecutionHold::default();
+    harness.config.execution_hold = Some(hold.clone());
+    let (mut client, _, _) = client_at(&harness, now);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let (_, command) = if closing {
+        close_order(&harness, &client)
+    } else {
+        order(&harness)
+    };
+    let entry = legacy_prepared(&client, &command, closing, now);
+    let cancel = cancellation(&client, &entry, now);
+    assert!(
+        client
+            .cancel_order(CancelOrder::new(
+                command.trader_id,
+                command.client_id,
+                command.strategy_id,
+                command.instrument_id,
+                command.client_order_id,
+                None,
+                nautilus_core::UUID4::new(),
+                command.ts_init,
+                None,
+                None,
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("held for opening release")
+    );
+    assert!(
+        client
+            .inner
+            .cancel_prepared(&cancel, entry.clone(), now)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("held for opening release")
+    );
+    assert_eq!(harness.source.intent_requests.load(Ordering::SeqCst), 0);
+
+    hold.release().unwrap();
+    client
+        .inner
+        .cancel_prepared(&cancel, entry, now)
+        .await
+        .unwrap();
+    assert_eq!(harness.source.intent_requests.load(Ordering::SeqCst), 1);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+fn execution_hold_is_bound_to_one_client_and_released_once() {
+    let hold = PapertradeExecutionHold::default();
+    let clone = hold.clone();
+    assert!(hold.release().is_err());
+    hold.claim().unwrap();
+    assert!(clone.claim().is_err());
+    assert!(clone.require_released().is_err());
+    clone.release().unwrap();
+    hold.require_released().unwrap();
+    assert!(hold.release().is_err());
+    assert!(hold.claim().is_err());
+    assert!(
+        PapertradeExecutionHold::default()
+            .require_released()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn execution_client_cannot_reuse_a_hold_or_deserialize_one() {
+    let _serial = support::SERIAL.lock().await;
+    let mut harness = support::Harness::new().await;
+    let now = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000_000;
+    let mut document = serde_json::to_value(&harness.config).unwrap();
+    document["execution_hold"] = Value::Null;
+    assert!(serde_json::from_value::<PapertradeExecutionClientConfig>(document).is_err());
+
+    let hold = PapertradeExecutionHold::default();
+    harness.config.execution_hold = Some(hold.clone());
+    assert!(serde_json::to_value(&harness.config).is_err());
+    let (client, _, _) = client_at(&harness, now);
+    hold.release().unwrap();
+    drop(client);
+
+    let refused_path = harness.config.journal_path.with_extension("refused");
+    harness.config.journal_path = refused_path.clone();
+    let result = PapertradeExecutionClientFactory.create(
+        TraderId::from("TESTER-001"),
+        "PAPERTRADE",
+        &harness.config,
+        harness.cache.clone().into(),
+    );
+    assert!(
+        result.is_err(),
+        "a released hold cannot authorize another client"
+    );
+    assert!(!refused_path.exists());
+
+    let replacement_hold = PapertradeExecutionHold::default();
+    harness.config.execution_hold = Some(replacement_hold.clone());
+    let (_replacement, _, _) = client_at(&harness, now);
+    assert!(replacement_hold.require_released().is_err());
 }
 
 #[rstest]

@@ -12,6 +12,7 @@ __all__ = [
     "PapertradeDataClientFactory",
     "PapertradeExecutionClientConfig",
     "PapertradeExecutionClientFactory",
+    "PapertradeExecutionHold",
     "PapertradeRiskBlocker",
 ]
 
@@ -54,6 +55,7 @@ class PapertradeExecutionClientConfig:
         risk_increase_until: int | None = None,
         exit_until: int | None = None,
         risk_blocker: PapertradeRiskBlocker | None = None,
+        execution_hold: PapertradeExecutionHold | None = None,
     ) -> None: ...
 
 @typing.final
@@ -64,6 +66,11 @@ class PapertradeExecutionClientFactory:
     @staticmethod
     def deployment_identity_json() -> str: ...
     def name(self) -> str: ...
+
+@typing.final
+class PapertradeExecutionHold:
+    def __init__(self) -> None: ...
+    def release(self) -> None: ...
 
 @typing.final
 class PapertradeRiskBlocker:

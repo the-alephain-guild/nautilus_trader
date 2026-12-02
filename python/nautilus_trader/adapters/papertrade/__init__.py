@@ -27,6 +27,7 @@ __all__ = [
     "PapertradeDataClientFactory",
     "PapertradeExecutionClientConfig",
     "PapertradeExecutionClientFactory",
+    "PapertradeExecutionHold",
     "PapertradeRiskBlocker",
 ]
 

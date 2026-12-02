@@ -18,8 +18,8 @@
 use crate::{
     config::{
         MAX_EXECUTION_WINDOW_SECONDS, PAPERTRADE, PapertradeDataClientConfig,
-        PapertradeExecutionClientConfig, PapertradeExecutionWindow, PapertradeJournalOpenMode,
-        PapertradeRiskBlocker,
+        PapertradeExecutionClientConfig, PapertradeExecutionHold, PapertradeExecutionWindow,
+        PapertradeJournalOpenMode, PapertradeRiskBlocker,
     },
     factories::{PapertradeDataClientFactory, PapertradeExecutionClientFactory},
 };
@@ -53,6 +53,20 @@ fn optional_exact_int(
             Ok(number)
         })
         .transpose()
+}
+
+#[pymethods]
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+impl PapertradeExecutionHold {
+    #[new]
+    fn py_new() -> Self {
+        Self::default()
+    }
+
+    #[pyo3(name = "release")]
+    fn py_release(&self) -> PyResult<()> {
+        self.release().map_err(to_pyvalue_err)
+    }
 }
 
 #[pymethods]
@@ -139,7 +153,7 @@ impl PapertradeExecutionClientConfig {
     #[pyo3(signature=(account_id,wallet_address,journal_path,build_id,session_private_key=None,leverage=10,
         origin=None,rpc_url=None,poll_interval_ms=3000,max_history_pages=1000,read_only=false,
         journal_mode="unregistered",expected_journal_id=None,minimum_journal_revision=None,
-        risk_increase_until=None,exit_until=None,risk_blocker=None))]
+        risk_increase_until=None,exit_until=None,risk_blocker=None,execution_hold=None))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
         account_id: AccountId,
@@ -163,6 +177,7 @@ impl PapertradeExecutionClientConfig {
         >,
         #[gen_stub(override_type(type_repr = "int | None"))] exit_until: Option<Bound<'_, PyAny>>,
         risk_blocker: Option<PapertradeRiskBlocker>,
+        execution_hold: Option<PapertradeExecutionHold>,
     ) -> PyResult<Self> {
         let minimum_revision = optional_exact_int(
             minimum_journal_revision,
@@ -218,6 +233,7 @@ impl PapertradeExecutionClientConfig {
         config.journal_open = journal_open;
         config.execution_window = execution_window;
         config.risk_blocker = risk_blocker;
+        config.execution_hold = execution_hold;
         config.validate_runtime_controls().map_err(to_pyvalue_err)?;
         Ok(config)
     }
@@ -312,6 +328,7 @@ pub fn papertrade(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PAPERTRADE_VENUE", Venue::from(PAPERTRADE))?;
     m.add_class::<PapertradeDataClientConfig>()?;
     m.add_class::<PapertradeExecutionClientConfig>()?;
+    m.add_class::<PapertradeExecutionHold>()?;
     m.add_class::<PapertradeRiskBlocker>()?;
     m.add_class::<PapertradeDataClientFactory>()?;
     m.add_class::<PapertradeExecutionClientFactory>()?;
@@ -341,6 +358,21 @@ mod tests {
 
     use super::PapertradeExecutionClientConfig;
     use crate::config::PapertradeJournalOpenMode;
+
+    #[rstest]
+    fn python_execution_hold_shares_an_explicit_single_release() {
+        Python::initialize();
+        Python::attach(|py| {
+            let hold = super::PapertradeExecutionHold::default();
+            let python = Py::new(py, hold.clone()).unwrap();
+            assert!(python.call_method0(py, "release").is_err());
+            hold.claim().unwrap();
+            assert!(hold.require_released().is_err());
+            python.call_method0(py, "release").unwrap();
+            hold.require_released().unwrap();
+            assert!(python.call_method0(py, "release").is_err());
+        });
+    }
 
     #[rstest]
     #[case("'0x'+'12'*32", "0", true)]
@@ -597,16 +629,24 @@ mod tests {
         });
     }
 
+    #[rstest]
+    #[case(false, "frozen")]
+    #[case(true, "held for opening release")]
     #[tokio::test]
-    async fn native_window_python_extractor_and_factory_keep_the_original_blocker() {
+    async fn native_python_extractor_and_factory_keep_original_controls(
+        #[case] use_execution_hold: bool,
+        #[case] refusal: &str,
+    ) {
         use crate::execution::tests::{
             order,
             support::{Harness, SERIAL},
         };
         use nautilus_common::{factories::ExecutionClientFactory, messages::ExecutionEvent};
         use nautilus_model::{events::OrderEventAny, identifiers::TraderId};
+        use pyo3::sync::PyOnceLock;
         use std::{sync::atomic::Ordering, time::Duration};
 
+        static PAPERTRADE_TEST_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
         let _serial = SERIAL.lock().await;
         let mut harness = Harness::new().await;
         let now = nautilus_core::time::get_atomic_clock_realtime()
@@ -614,9 +654,14 @@ mod tests {
             .as_u64()
             / 1_000_000_000;
         Python::initialize();
-        let (configuration, blocker) = Python::attach(|py| {
-            let module = PyModule::new(py, "papertrade").unwrap();
-            super::papertrade(py, &module).unwrap();
+        let (configuration, blocker, hold) = Python::attach(|py| {
+            let module = PAPERTRADE_TEST_MODULE
+                .get_or_init(py, || {
+                    let module = PyModule::new(py, "papertrade").unwrap();
+                    super::papertrade(py, &module).unwrap();
+                    module.unbind()
+                })
+                .bind(py);
             let blocker = module
                 .getattr("PapertradeRiskBlocker")
                 .unwrap()
@@ -640,6 +685,16 @@ mod tests {
             fields.set_item("risk_increase_until", now + 7200).unwrap();
             fields.set_item("exit_until", now + 10800).unwrap();
             fields.set_item("risk_blocker", &blocker).unwrap();
+            let hold = use_execution_hold.then(|| {
+                let hold = module
+                    .getattr("PapertradeExecutionHold")
+                    .unwrap()
+                    .call0()
+                    .unwrap();
+                assert!(hold.call_method0("release").is_err());
+                fields.set_item("execution_hold", &hold).unwrap();
+                hold.unbind()
+            });
             let object = py
                 .get_type::<PapertradeExecutionClientConfig>()
                 .call(
@@ -655,6 +710,7 @@ mod tests {
             (
                 super::extract_execution_config(py, object.unbind()).unwrap(),
                 blocker.unbind(),
+                hold,
             )
         });
         let mut client = super::PapertradeExecutionClientFactory
@@ -669,18 +725,20 @@ mod tests {
         client.connect().await.unwrap();
         let (_order, command) = order(&harness);
         let identity = command.client_order_id;
-        Python::attach(|py| {
-            blocker.call_method0(py, "freeze").unwrap();
-            blocker.call_method0(py, "freeze").unwrap();
-            assert!(
-                blocker
-                    .call_method0(py, "is_frozen")
-                    .unwrap()
-                    .extract::<bool>(py)
-                    .unwrap()
-            );
-        });
-        client.submit_order(command).unwrap();
+        if hold.is_none() {
+            Python::attach(|py| {
+                blocker.call_method0(py, "freeze").unwrap();
+                blocker.call_method0(py, "freeze").unwrap();
+                assert!(
+                    blocker
+                        .call_method0(py, "is_frozen")
+                        .unwrap()
+                        .extract::<bool>(py)
+                        .unwrap()
+                );
+            });
+        }
+        client.submit_order(command.clone()).unwrap();
         let result = tokio::time::timeout(Duration::from_secs(3), async {
             while let Some(event) = harness._events.recv().await {
                 match event {
@@ -692,7 +750,7 @@ mod tests {
                     ExecutionEvent::Order(OrderEventAny::Submitted(event))
                         if event.client_order_id == identity =>
                     {
-                        return Err("factory clone lost the blocker");
+                        return Err("factory clone lost the admission control");
                     }
                     _ => {}
                 }
@@ -701,9 +759,23 @@ mod tests {
         })
         .await
         .unwrap();
-        client.disconnect().await.unwrap();
-        assert!(result.unwrap().contains("frozen"));
+        assert!(result.unwrap().contains(refusal));
         assert_eq!(harness.source.intent_requests.load(Ordering::SeqCst), 0);
+        if let Some(hold) = hold {
+            Python::attach(|py| {
+                hold.call_method0(py, "release").unwrap();
+            });
+            client.submit_order(command).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while harness.source.intent_requests.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(harness.source.intent_requests.load(Ordering::SeqCst), 1);
+        }
+        client.disconnect().await.unwrap();
     }
 
     fn config<'py>(py: Python<'py>, fields: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {

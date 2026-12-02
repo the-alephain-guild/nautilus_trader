@@ -24,12 +24,69 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
 pub const PAPERTRADE: &str = "PAPERTRADE";
 pub const MAX_EXECUTION_WINDOW_SECONDS: u64 = u64::MAX / 1_000_000_000;
+
+/// An opening hold that can be released once, for the client that first claims it.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.adapters.papertrade", from_py_object, frozen)
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.papertrade")
+)]
+pub struct PapertradeExecutionHold {
+    state: Arc<AtomicU8>,
+}
+
+impl PapertradeExecutionHold {
+    const UNBOUND: u8 = 0;
+    const HELD: u8 = 1;
+    const RELEASED: u8 = 2;
+
+    pub(crate) fn claim(&self) -> anyhow::Result<()> {
+        self.state
+            .compare_exchange(
+                Self::UNBOUND,
+                Self::HELD,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| {
+                anyhow::anyhow!("Papertrade execution hold already belongs to a client")
+            })?;
+        Ok(())
+    }
+
+    /// Releases the bound client without changing any venue or admission limits.
+    pub fn release(&self) -> anyhow::Result<()> {
+        self.state
+            .compare_exchange(
+                Self::HELD,
+                Self::RELEASED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| {
+                anyhow::anyhow!("Papertrade execution hold must be bound and unreleased")
+            })?;
+        Ok(())
+    }
+
+    pub(crate) fn require_released(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.state.load(Ordering::Acquire) == Self::RELEASED,
+            "Papertrade execution is held for opening release"
+        );
+        Ok(())
+    }
+}
 
 /// An additional, irreversible denial mechanism; an unfrozen value grants no authority.
 #[derive(Debug, Clone, Default)]
@@ -194,6 +251,24 @@ fn reject_blocker_deserialization<'de, D: serde::Deserializer<'de>>(
     ))
 }
 
+fn reject_hold_serialization<S: serde::Serializer>(
+    _: &Option<PapertradeExecutionHold>,
+    _: S,
+) -> Result<S::Ok, S::Error> {
+    Err(serde::ser::Error::custom(
+        "Papertrade execution hold cannot be serialized",
+    ))
+}
+
+fn reject_hold_deserialization<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PapertradeExecutionHold>, D::Error> {
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "Papertrade execution hold must be injected by the kernel",
+    ))
+}
+
 /// Selects first creation or recovery bound to a previously registered journal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
@@ -266,6 +341,13 @@ pub struct PapertradeExecutionClientConfig {
         deserialize_with = "reject_blocker_deserialization"
     )]
     pub risk_blocker: Option<PapertradeRiskBlocker>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "reject_hold_serialization",
+        deserialize_with = "reject_hold_deserialization"
+    )]
+    pub execution_hold: Option<PapertradeExecutionHold>,
     pub build_id: String,
     pub leverage: u32,
     pub origin: String,
@@ -301,6 +383,7 @@ impl PapertradeExecutionClientConfig {
             journal_open: PapertradeJournalOpenMode::default(),
             execution_window: PapertradeExecutionWindow::default(),
             risk_blocker: None,
+            execution_hold: None,
             build_id,
             leverage: 10,
             origin: public.origin,

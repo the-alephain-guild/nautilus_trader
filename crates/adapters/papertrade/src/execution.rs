@@ -133,6 +133,9 @@ impl PapertradeExecutionClient {
                 .map_err(|_| anyhow::anyhow!("Invalid session private key"))?;
             Some(PapertradeSigner::new(signer))
         };
+        if let Some(hold) = &config.execution_hold {
+            hold.claim()?;
+        }
         let clock = get_atomic_clock_realtime();
         let emitter = ExecutionEventEmitter::new(
             clock,
